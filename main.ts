@@ -1,50 +1,53 @@
-// Token launch radar — entry point (Node 22).
+// Token launch radar — entry point (Node 22, standard library only).
 //
-// Reads the sealed snapshot through vendor/makefun-board.ts, ranks the
-// tokenless, non-wrapper protocols by implied launch value, and writes:
-//   out/board.json      the full ranked board (>= 100 rows)
-//   out/dossier.json    run dossier: inputs, method, coverage, top entries
-//   dashboard/data.js   the same board embedded for the static dashboard,
-//                       so the page renders with no network at all
+// Run contract (kit starter): reads the sealed snapshot from
+// /input/snapshot.json (or --input <file|dir>), ranks the tokenless,
+// non-wrapper protocols by implied launch value with lib/model.ts, and
+// writes into /output (or --output <dir>, or $MAKEFUN_OUTPUT_DIR locally):
+//   board.json      the full ranked board (>= 100 rows)
+//   data.js         the same board embedded for the static dashboard
+//   dashboard/      copy of this repo's dashboard/ (data.js refreshed)
+//   screenshots/    copy of this repo's screenshots/ (3 images)
+//   dossier.json    written last with vendor/makefun-board.ts buildDossier
 //
-// Run: node main.ts
+// Local check:
+//   MAKEFUN_OUTPUT_DIR=/tmp/radar-out node main.ts \
+//     --input ../token-radar-01-kit/input/snapshot.json
 
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildBoard, normalizeProtocol } from "./lib/model.ts";
 import type { ProtocolRecord } from "./lib/model.ts";
+import { buildDossier } from "./vendor/makefun-board.ts";
 
 const root = dirname(fileURLToPath(import.meta.url));
 
+/** The scorer's own caps (reference/gate.json), as the kit starter states. */
+const TEXT_MAX_BYTES = 65_536;
+const SCREENSHOT_CAPS = { max: 4, max_bytes: 524_288 };
+const IMAGE_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
+
+/** --name <value> (or --name=<value>) out of the arguments, or the fallback. */
+function arg(name: string, fallback: string): string {
+  const at = process.argv.indexOf(`--${name}`);
+  if (at >= 0 && at + 1 < process.argv.length) return process.argv[at + 1]!;
+  const withEquals = process.argv.find((a) => a.startsWith(`--${name}=`));
+  return withEquals === undefined ? fallback : withEquals.slice(name.length + 3);
+}
+
 // ---------------------------------------------------------------------------
-// Snapshot loading.
-//
-// The vendor module is the kit's data interface; its exact export shape is
-// treated defensively. We accept, in order:
-//   - a function export (default or named) returning the snapshot or a
-//     promise of it: loadSnapshot / getSnapshot / snapshot / protocols /
-//     getProtocols / board / data / load / read
-//   - a plain export holding the snapshot: protocols / snapshot / data /
-//     board / default
-// and then dig the protocol array out of whatever came back, however deeply
-// it is nested under keys like protocols/items/results/data.
+// Snapshot loading: /input/snapshot.json in the grader, --input locally.
 // ---------------------------------------------------------------------------
 
-const FUNCTION_EXPORTS = [
-  "loadSnapshot",
-  "getSnapshot",
-  "snapshot",
-  "getProtocols",
-  "protocols",
-  "board",
-  "getBoard",
-  "load",
-  "read",
-  "data",
-  "default",
-];
-const VALUE_EXPORTS = ["protocols", "snapshot", "data", "board", "items", "default"];
 const ARRAY_KEYS = ["protocols", "items", "results", "data", "board", "rows", "entries", "list"];
 
 function looksLikeProtocolArray(v: unknown): v is unknown[] {
@@ -67,7 +70,6 @@ function digProtocolArray(value: unknown, depth = 0): unknown[] | null {
     const found = digProtocolArray(obj[key], depth + 1);
     if (found) return found;
   }
-  // Last resort: any nested array that looks like protocols.
   for (const v of Object.values(obj)) {
     const found = digProtocolArray(v, depth + 1);
     if (found) return found;
@@ -110,86 +112,22 @@ function extractSnapshot(value: unknown, label: string): SnapshotData | null {
   return { records, source: label, watchlist, asOf };
 }
 
-// The sealed snapshot ships as input/snapshot.json in the kit. Where exactly
-// it sits relative to this program depends on how the entry is unpacked, so
-// probe the plausible locations (and $SNAPSHOT_PATH) instead of assuming one.
-async function loadSnapshotFile(): Promise<SnapshotData | null> {
-  const candidates: string[] = [];
-  if (process.env.SNAPSHOT_PATH) candidates.push(process.env.SNAPSHOT_PATH);
-  candidates.push(
-    join(root, "input", "snapshot.json"),
-    join(root, "snapshot.json"),
-    join(root, "..", "input", "snapshot.json"),
-    join(root, "..", "token-radar-01-kit", "input", "snapshot.json"),
-    join(root, "..", "token-radar-kit", "input", "snapshot.json"),
-  );
-  // Sibling kit directories, whatever they are named.
-  try {
-    const parent = join(root, "..");
-    for (const entry of await readdir(parent)) {
-      candidates.push(join(parent, entry, "input", "snapshot.json"));
-    }
-  } catch {
-    // No readable parent directory; the explicit candidates still apply.
-  }
-  for (const path of candidates) {
-    try {
-      const parsed: unknown = JSON.parse(await readFile(path, "utf8"));
-      const snap = extractSnapshot(parsed, `sealed snapshot at ${path}`);
-      if (snap) return snap;
-    } catch {
-      // Missing or unreadable candidate; try the next one.
-    }
-  }
-  return null;
-}
-
-async function loadSnapshotRecords(): Promise<SnapshotData> {
-  const fromFile = await loadSnapshotFile();
-  if (fromFile) return fromFile;
-
-  const vendorPath = join(root, "vendor", "makefun-board.ts");
-  let mod: Record<string, unknown>;
-  try {
-    mod = (await import(vendorPath)) as Record<string, unknown>;
-  } catch (err) {
-    throw new Error(
-      `no snapshot file found and could not import vendor/makefun-board.ts: ` +
-        `${err instanceof Error ? err.message : String(err)}`,
+function loadSnapshot(): SnapshotData {
+  const inputArg = arg("input", process.env.SNAPSHOT_PATH ?? "/input");
+  const inputFile = inputArg.endsWith(".json") ? inputArg : join(inputArg, "snapshot.json");
+  if (!existsSync(inputFile)) {
+    process.stderr.write(
+      `token radar: no snapshot at ${inputFile}: pass --input <snapshot.json|directory> or mount the sealed /input\n`,
     );
+    process.exit(2);
   }
-
-  const attempts: Array<{ label: string; value: unknown }> = [];
-  for (const name of FUNCTION_EXPORTS) {
-    const fn = mod[name];
-    if (typeof fn === "function") {
-      try {
-        attempts.push({ label: `${name}()`, value: await (fn as () => unknown)() });
-      } catch {
-        // A loader that needs arguments is not our loader; keep trying.
-      }
-    }
+  const parsed: unknown = JSON.parse(readFileSync(inputFile, "utf8"));
+  const snap = extractSnapshot(parsed, `sealed snapshot at ${inputFile}`);
+  if (!snap) {
+    process.stderr.write(`token radar: ${inputFile} holds no protocol records\n`);
+    process.exit(1);
   }
-  for (const name of VALUE_EXPORTS) {
-    if (mod[name] !== undefined && typeof mod[name] !== "function") {
-      attempts.push({ label: name, value: mod[name] });
-    }
-  }
-  // The module namespace itself may be the snapshot container.
-  attempts.push({ label: "module", value: mod });
-
-  for (const attempt of attempts) {
-    const snap = extractSnapshot(
-      attempt.value,
-      `vendor/makefun-board.ts via ${attempt.label}`,
-    );
-    if (snap) return snap;
-  }
-  throw new Error(
-    "no sealed snapshot found (looked for input/snapshot.json around the program " +
-      "and in vendor/makefun-board.ts exports: " +
-      `${Object.keys(mod).join(", ") || "none"})`,
-  );
+  return snap;
 }
 
 // ---------------------------------------------------------------------------
@@ -201,17 +139,34 @@ function fmtUsd(n: number): string {
   return `$${n.toFixed(0)}`;
 }
 
-async function main(): Promise<void> {
+/** Copy one directory's regular files into `to`, skipping dotfiles. */
+function copyFiles(from: string, to: string): string[] {
+  if (!existsSync(from)) return [];
+  mkdirSync(to, { recursive: true });
+  const copied: string[] = [];
+  for (const name of readdirSync(from)) {
+    if (name.startsWith(".")) continue;
+    const path = join(from, name);
+    if (!statSync(path).isFile()) continue;
+    copyFileSync(path, join(to, name));
+    copied.push(name);
+  }
+  return copied;
+}
+
+function main(): void {
   const startedAt = new Date().toISOString();
-  const { records, source, watchlist, asOf } = await loadSnapshotRecords();
+  const out = arg("output", process.env.MAKEFUN_OUTPUT_DIR ?? "/output");
+  const { records, source, watchlist, asOf } = loadSnapshot();
   const { rows, stats } = buildBoard(records, 100, watchlist);
   const watchlistCovered = rows.filter((r) => r.watchlist).length;
 
   if (rows.length < 100) {
-    console.warn(
-      `warning: board has ${rows.length} rows (< 100); the snapshot only yielded ` +
-        `${stats.candidates} tokenless candidates out of ${stats.snapshotSize} protocols`,
+    process.stderr.write(
+      `token radar: board has ${rows.length} rows (< 100); the snapshot only yielded ` +
+        `${stats.candidates} tokenless candidates out of ${stats.snapshotSize} protocols\n`,
     );
+    process.exit(1);
   }
 
   const board = {
@@ -229,54 +184,43 @@ async function main(): Promise<void> {
     rows,
   };
 
-  const dossier = {
-    competition: "token-radar-01",
-    generatedAt: startedAt,
-    source,
-    coverage: {
-      snapshotProtocols: stats.snapshotSize,
-      alreadyHasToken: stats.withToken,
-      wrappersExcluded: stats.wrappersExcluded,
-      candidatesRanked: stats.candidates,
-      boardRows: stats.boardSize,
-      watchlistTotal: watchlist.length,
-      watchlistCovered,
-      totalImpliedFdvUsd: stats.totalImpliedFdvUsd,
-    },
-    method: board.method,
-    filters: [
-      "no recorded token (symbol / gecko / cmc / token address / mcap / price all absent)",
-      "not a wrapped, staked, bridged or liquid-staking product of a trading asset",
-      "usage floor TVL >= $100K or recorded fees, relaxed only if the board would fall below 100 rows",
-    ],
-    top10: rows.slice(0, 10).map((r) => ({
-      rank: r.rank,
-      name: r.name,
-      category: r.category,
-      tvlUsd: r.tvlUsd,
-      impliedFdvUsd: r.impliedFdvUsd,
-      impliedAirdropUsd: r.impliedAirdropUsd,
-      confidence: r.confidence,
-    })),
-    categories: Object.entries(
-      rows.reduce<Record<string, number>>((acc, r) => {
-        acc[r.category] = (acc[r.category] ?? 0) + 1;
-        return acc;
-      }, {}),
-    )
-      .sort((a, b) => b[1] - a[1])
-      .map(([category, count]) => ({ category, count })),
-  };
-
-  await mkdir(join(root, "out"), { recursive: true });
-  await mkdir(join(root, "dashboard"), { recursive: true });
-  await writeFile(join(root, "out", "board.json"), JSON.stringify(board, null, 2) + "\n");
-  await writeFile(join(root, "out", "dossier.json"), JSON.stringify(dossier, null, 2) + "\n");
+  mkdirSync(out, { recursive: true });
+  writeFileSync(join(out, "board.json"), JSON.stringify(board, null, 2) + "\n");
   // Embedded copy for the static dashboard: file:// pages cannot fetch JSON,
-  // and the brief requires rendering with no network.
-  await writeFile(
-    join(root, "dashboard", "data.js"),
-    `window.BOARD = ${JSON.stringify(board)};\n`,
+  // and the brief requires rendering with no network. The dashboard page
+  // reads data.js beside itself; the contract also puts one at /output.
+  const dataScript = `window.BOARD = ${JSON.stringify(board)};\n`;
+  writeFileSync(join(out, "data.js"), dataScript);
+
+  copyFiles(join(root, "dashboard"), join(out, "dashboard"));
+  writeFileSync(join(out, "dashboard", "data.js"), dataScript);
+
+  const shots = copyFiles(join(root, "screenshots"), join(out, "screenshots"));
+  if (shots.length < 3) {
+    process.stderr.write(
+      `token radar: screenshots/ holds ${shots.length} image${shots.length === 1 ? "" : "s"}: ` +
+        `hand in 3, the board, a detail view and a filtered view\n`,
+    );
+    process.exit(1);
+  }
+  for (const name of shots) {
+    if (!IMAGE_NAME.test(name)) {
+      process.stderr.write(
+        `token radar: screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters\n`,
+      );
+      process.exit(1);
+    }
+  }
+
+  // The dossier is written last: the scorer rebuilds it from this /output
+  // and compares bytes.
+  writeFileSync(
+    join(out, "dossier.json"),
+    buildDossier(out, {
+      text_max_bytes: TEXT_MAX_BYTES,
+      screenshots: SCREENSHOT_CAPS,
+      dashboard: { max_files: 400, max_bytes: 4_194_304 },
+    }),
   );
 
   console.log(`snapshot: ${stats.snapshotSize} protocols (${source})`);
@@ -290,10 +234,16 @@ async function main(): Promise<void> {
       `  #${r.rank} ${r.name} (${r.category}) TVL ${fmtUsd(r.tvlUsd)} -> implied FDV ${fmtUsd(r.impliedFdvUsd)}`,
     );
   }
-  console.log("wrote out/board.json, out/dossier.json, dashboard/data.js");
+  console.log(
+    `wrote ${join(out, "board.json")}, ${join(out, "data.js")}, ` +
+      `${join(out, "dashboard")}, ${join(out, "screenshots")} (${shots.length} images), ` +
+      `${join(out, "dossier.json")}`,
+  );
 }
 
-main().catch((err) => {
+try {
+  main();
+} catch (err) {
   console.error(err instanceof Error ? err.message : String(err));
   process.exit(1);
-});
+}
