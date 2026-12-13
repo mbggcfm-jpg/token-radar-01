@@ -3,12 +3,90 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token Radar — pre-token protocols ranked by implied value</title>
+<title>Token Launch Radar — tokenless protocols ranked by implied launch value</title>
+<meta name="description" content="Every DefiLlama protocol with no token and no wrapper, ranked by what a launch would be worth, with a farm plan for each.">
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<main id="board" aria-busy="true"></main>
-<script src="../data.js"></script>
+<header class="hero">
+  <div class="hero-inner">
+    <p class="eyebrow">make.fun · token-radar-01</p>
+    <h1>Token Launch Radar</h1>
+    <p class="lede">
+      Protocols DefiLlama tracks that still have <strong>no token</strong> and are not a
+      wrapped or staked product of one that trades — ranked by what a launch would be
+      worth, with the steps to farm each one.
+    </p>
+    <div class="stat-strip" id="statStrip" aria-label="Board summary"></div>
+  </div>
+</header>
+
+<main class="layout">
+  <section class="board-panel" aria-label="Ranked board">
+    <div class="controls">
+      <label class="search">
+        <span class="sr-only">Search protocols</span>
+        <input id="search" type="search" placeholder="Search name, category, chain…" autocomplete="off">
+      </label>
+      <label>
+        <span class="sr-only">Category</span>
+        <select id="categoryFilter"></select>
+      </label>
+      <label>
+        <span class="sr-only">Chain</span>
+        <select id="chainFilter"></select>
+      </label>
+      <label>
+        <span class="sr-only">Minimum TVL</span>
+        <select id="tvlFilter">
+          <option value="0">Any TVL</option>
+          <option value="1000000">TVL ≥ $1M</option>
+          <option value="10000000">TVL ≥ $10M</option>
+          <option value="100000000">TVL ≥ $100M</option>
+        </select>
+      </label>
+      <label>
+        <span class="sr-only">Sort</span>
+        <select id="sortSelect">
+          <option value="rank">Sort: rank</option>
+          <option value="fdv">Sort: implied FDV</option>
+          <option value="tvl">Sort: TVL</option>
+          <option value="fees">Sort: 30d fees</option>
+          <option value="airdrop">Sort: airdrop est.</option>
+        </select>
+      </label>
+    </div>
+    <p class="result-count" id="resultCount" role="status"></p>
+    <div class="table-wrap">
+      <table id="boardTable">
+        <thead>
+          <tr>
+            <th class="num">#</th>
+            <th>Protocol</th>
+            <th>Category</th>
+            <th class="num">TVL</th>
+            <th class="num">Implied FDV</th>
+            <th class="num">Airdrop est.</th>
+            <th>Score</th>
+          </tr>
+        </thead>
+        <tbody id="boardBody"></tbody>
+      </table>
+    </div>
+    <p class="empty" id="emptyState" hidden>No protocols match those filters. Loosen one and the radar picks them up again.</p>
+  </section>
+
+  <aside class="detail-panel" id="detailPanel" aria-label="Protocol detail">
+    <div id="detailContent"></div>
+  </aside>
+</main>
+
+<footer class="foot">
+  <p id="methodNote"></p>
+  <p>Estimates, not promises: most tokenless protocols never launch. Never farm with money you cannot leave parked, and only ever use official links.</p>
+</footer>
+
+<script src="data.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
